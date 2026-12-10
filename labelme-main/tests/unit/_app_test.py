@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+import os
+import struct
+import zlib
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
+
+import numpy as np
+import PIL.features
+import pytest
+from loguru import logger
+from PySide6 import QtCore
+from PySide6 import QtGui
+
+from labelme import __appname__
+from labelme import _app
+from labelme._core import _label_flags
+from labelme._core._shape import Shape
+
+
+@pytest.mark.parametrize("has_openjpeg", [True, False])
+def test_supported_image_extensions_include_jpeg2000_with_openjpeg(
+    *, monkeypatch: pytest.MonkeyPatch, has_openjpeg: bool
+) -> None:
+    monkeypatch.setattr(
+        QtGui.QImageReader,
+        "supportedImageFormats",
+        lambda: [QtCore.QByteArray(b"png")],
+    )
+    monkeypatch.setattr(PIL.features, "check_codec", lambda _codec: has_openjpeg)
+
+    extensions = _app._list_supported_image_extensions()
+
+    assert ".png" in extensions
+    for suffix in (".jp2", ".jpx", ".j2k", ".j2c"):
+        assert (suffix in extensions) is has_openjpeg
+
+
+@pytest.mark.parametrize(
+    "label, existing_labels, policy, expected",
+    [
+        ("cat", [], None, True),
+        ("cat", ["cat"], "exact", True),
+        ("cat", ["dog"], "exact", False),
+        ("cat", ["cat"], "unknown", False),
+    ],
+    ids=["policy-none", "exact-match", "exact-no-match", "unknown-policy"],
+)
+def test_is_valid_label(
+    *, label: str, existing_labels: list[str], policy: str | None, expected: bool
+) -> None:
+    assert (
+        _app._is_valid_label(
+            label=label, existing_labels=existing_labels, policy=policy
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "image_path, file_index, file_count, dirty, expected",
+    [
+        (None, None, 0, False, __appname__),
+        ("img.png", None, 0, False, f"{__appname__} - img.png"),
+        ("img.png", 1, 5, False, f"{__appname__} - img.png [2/5]"),
+        ("img.png", 0, 5, False, f"{__appname__} - img.png [1/5]"),
+        ("img.png", 0, 0, False, f"{__appname__} - img.png"),
+        ("img.png", None, 5, False, f"{__appname__} - img.png"),
+        ("img.png", 1, 5, True, f"{__appname__} - img.png [2/5]*"),
+        (None, None, 0, True, f"{__appname__}*"),
+        ("img.png", None, 0, True, f"{__appname__} - img.png*"),
+    ],
+    ids=[
+        "appname-only",
+        "path-no-index",
+        "path-with-index",
+        "first-file-index-zero",
+        "index-set-count-zero",
+        "count-set-no-index",
+        "path-index-dirty",
+        "appname-dirty",
+        "path-dirty",
+    ],
+)
+def test_format_window_title(
+    *,
+    image_path: str | None,
+    file_index: int | None,
+    file_count: int,
+    dirty: bool,
+    expected: str,
+) -> None:
+    assert (
+        _app._format_window_title(
+            image_path=image_path,
+            file_index=file_index,
+            file_count=file_count,
+            dirty=dirty,
+        )
+        == expected
+    )
+
+
+def _make_png_bytes(
+    *,
+    width: int,
+    height: int,
+    image_format: QtGui.QImage.Format,
+) -> bytes:
+    image = QtGui.QImage(width, height, image_format)
+    image.fill(0)
+    buffer = QtCore.QBuffer()
+    buffer.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+    image.save(buffer, "PNG")  # ty: ignore[no-matching-overload]
+    return bytes(buffer.data())  # ty: ignore[invalid-argument-type]
+
+
+def test_make_image_too_large_message_explains_allocation_limit(
+    *,
+    set_allocation_limit: Callable[[int], None],
+) -> None:
+    image_data = _make_png_bytes(
+        width=800, height=600, image_format=QtGui.QImage.Format.Format_RGB32
+    )
+    set_allocation_limit(1)
+    assert QtGui.QImage.fromData(image_data).isNull()
+
+    message = _app._make_image_too_large_message(image_data=image_data)
+
+    assert message is not None
+    assert "800x600" in message
+    assert "1 MB" in message
+    assert "gdal_retile.py" in message
+
+
+def test_make_image_too_large_message_accounts_for_bit_depth(
+    *,
+    set_allocation_limit: Callable[[int], None],
+) -> None:
+    # 800x600 at 16 bits per channel decodes to 8 bytes/pixel (~3.7 MB), so a
+    # 2 MB limit rejects it even though a flat 4-bytes/pixel estimate
+    # (~1.8 MB) would wrongly conclude it fits.
+    image_data = _make_png_bytes(
+        width=800, height=600, image_format=QtGui.QImage.Format.Format_RGBA64
+    )
+    set_allocation_limit(2)
+    assert QtGui.QImage.fromData(image_data).isNull()
+
+    message = _app._make_image_too_large_message(image_data=image_data)
+
+    assert message is not None
+    assert "800x600" in message
+    assert "4 MB" in message
+    assert "2 MB" in message
+
+
+def test_make_image_too_large_message_uses_minimum_gui_depth(
+    *,
+    set_allocation_limit: Callable[[int], None],
+) -> None:
+    image_data = _make_png_bytes(
+        width=800, height=600, image_format=QtGui.QImage.Format.Format_Indexed8
+    )
+    set_allocation_limit(1)
+    assert QtGui.QImage.fromData(image_data).isNull()
+
+    message = _app._make_image_too_large_message(image_data=image_data)
+
+    assert message is not None
+    assert "2 MB" in message
+    assert "1 MB" in message
+
+
+@pytest.mark.usefixtures("qapp")
+def test_make_image_too_large_message_reports_per_side_limit() -> None:
+    # A hand-built PNG whose header claims the dimensions from #2388 but
+    # carries no pixel data: QImageReader reads the size from the header
+    # alone, so the real decode path runs without a multi-GB allocation.
+    def make_chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload))
+        )
+
+    ihdr = struct.pack(">IIBBBBB", 37296, 49319, 8, 2, 0, 0, 0)
+    image_data = (
+        b"\x89PNG\r\n\x1a\n"
+        + make_chunk(b"IHDR", ihdr)
+        + make_chunk(b"IDAT", b"")
+        + make_chunk(b"IEND", b"")
+    )
+
+    message = _app._make_image_too_large_message(image_data=image_data)
+
+    assert message is not None
+    assert "37296x49319" in message
+    assert "32767" in message
+    assert "gdal_retile.py" in message
+
+
+def test_make_image_too_large_message_rounds_the_need_up(
+    *,
+    set_allocation_limit: Callable[[int], None],
+) -> None:
+    # 800x680 at 4 bytes/pixel needs ~2.1 MB: over a 2 MB limit, but plain
+    # round() would render the contradictory "needs about 2 MB, but the
+    # decode limit is 2 MB".
+    image_data = _make_png_bytes(
+        width=800, height=680, image_format=QtGui.QImage.Format.Format_RGB32
+    )
+    set_allocation_limit(2)
+    assert QtGui.QImage.fromData(image_data).isNull()
+
+    message = _app._make_image_too_large_message(image_data=image_data)
+
+    assert message is not None
+    assert "3 MB" in message
+    assert "2 MB" in message
+
+
+@pytest.mark.usefixtures("qapp")
+def test_make_image_too_large_message_is_none_for_undecodable_data() -> None:
+    assert _app._make_image_too_large_message(image_data=b"not an image") is None
+
+
+@pytest.mark.usefixtures("qapp")
+def test_make_image_too_large_message_is_none_within_allocation_limit() -> None:
+    assert (
+        _app._make_image_too_large_message(
+            image_data=_make_png_bytes(
+                width=8, height=8, image_format=QtGui.QImage.Format.Format_RGB32
+            )
+        )
+        is None
+    )
+
+
+def _make_shape(*, label: str, flags: dict[str, bool]) -> Shape:
+    return Shape(
+        label=label,
+        points=np.array([[0.0, 0.0], [10.0, 20.0]]),
+        shape_type="rectangle",
+        flags=flags,
+        description="",
+    )
+
+
+@pytest.mark.parametrize(
+    "label, saved_flags, label_flags, expected",
+    [
+        (
+            "cat",
+            {},
+            {"^cat$": ["occluded", "truncated"]},
+            {"occluded": False, "truncated": False},
+        ),
+        (
+            "cat",
+            {"occluded": True},
+            {"^cat$": ["occluded", "truncated"]},
+            {"occluded": True, "truncated": False},
+        ),
+        (
+            "cat",
+            {"reviewed": True},
+            {"^cat$": ["occluded"]},
+            {"occluded": False, "reviewed": True},
+        ),
+        ("dog", {}, {"^cat$": ["occluded"]}, {}),
+        ("bigcat", {}, {"cat$": ["occluded"]}, {}),
+        (
+            "cat",
+            {},
+            {"^cat$": ["occluded"], "^ca": ["blurry"], "^dog$": ["truncated"]},
+            {"occluded": False, "blurry": False},
+        ),
+        ("cat", {"occluded": True}, None, {"occluded": True}),
+        ("cat", {"occluded": True}, {}, {"occluded": True}),
+        ("cat", {}, {"cat(": ["occluded"]}, {}),
+        (
+            "cat",
+            {},
+            {"cat(": ["broken"], "^cat$": ["occluded"]},
+            {"occluded": False},
+        ),
+        # An unquoted numeric key in ~/.labelmerc reaches us as an int.
+        ("2024", {}, {2024: ["occluded"]}, {}),
+    ],
+    ids=[
+        "matched-keys-default-to-false",
+        "saved-flag-overrides-default",
+        "saved-flag-outside-config-kept",
+        "unmatched-pattern-seeds-nothing",
+        "pattern-anchored-at-the-label-start",
+        "matching-patterns-union",
+        "label-flags-none",
+        "label-flags-empty",
+        "invalid-pattern-skipped",
+        "valid-pattern-applies-despite-an-invalid-one",
+        "non-str-pattern-skipped",
+    ],
+)
+def test_with_default_flags_merges_label_flags(
+    *,
+    label: str,
+    saved_flags: dict[str, bool],
+    label_flags: dict[str, list[str]] | None,
+    expected: dict[str, bool],
+) -> None:
+    (shape,) = _label_flags.with_default_flags(
+        shapes=[_make_shape(label=label, flags=saved_flags)],
+        label_flags=label_flags,
+    )
+    assert shape.flags == expected
+
+
+def test_with_default_flags_warns_once_per_shape_with_a_non_str_label() -> None:
+    # The file format types a shape's label as a string and the reader rejects
+    # a non-string one, so only a caller bypassing the reader reaches the guard.
+    unlabeled = [
+        _make_shape(label=cast(str, None), flags={"occluded": True}),
+        _make_shape(label=cast(str, None), flags={}),
+    ]
+    warnings_logged: list[str] = []
+    sink_id = logger.add(
+        lambda m: warnings_logged.append(m.record["message"]), level="WARNING"
+    )
+    try:
+        shapes = _label_flags.with_default_flags(
+            shapes=unlabeled,
+            label_flags={"^cat$": ["occluded"], "^dog$": ["truncated"]},
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert [shape.flags for shape in shapes] == [{"occluded": True}, {}]
+    assert warnings_logged == ["shape.label is not str: None"] * 2
+
+
+def test_with_default_flags_gives_each_shape_its_own_flags() -> None:
+    shapes = _label_flags.with_default_flags(
+        shapes=[
+            _make_shape(label="cat", flags={"occluded": True}),
+            _make_shape(label="cat", flags={}),
+        ],
+        label_flags={"^cat$": ["occluded"]},
+    )
+    assert [shape.flags for shape in shapes] == [
+        {"occluded": True},
+        {"occluded": False},
+    ]
+
+
+def test_with_default_flags_keeps_the_other_fields_and_the_id() -> None:
+    mask = np.ones((2, 3), dtype=bool)
+    source = Shape(
+        label="car",
+        points=np.array([[1.0, 2.0], [3.0, 4.0]]),
+        shape_type="mask",
+        flags={},
+        description="a parked car",
+        group_id=7,
+        mask=mask,
+        locked=True,
+        other_data={"score": 0.9},
+    )
+
+    (shape,) = _label_flags.with_default_flags(
+        shapes=[source], label_flags={"^car$": ["parked"]}
+    )
+
+    assert shape.id == source.id
+    assert shape.flags == {"parked": False}
+    assert source.flags == {}
+    assert shape.label == "car"
+    assert shape.shape_type == "mask"
+    assert shape.description == "a parked car"
+    assert shape.group_id == 7
+    assert shape.locked is True
+    assert shape.other_data == {"score": 0.9}
+    np.testing.assert_array_equal(shape.mask, mask)
+    assert shape.points.tolist() == [[1.0, 2.0], [3.0, 4.0]]
+
+
+@pytest.mark.usefixtures("qapp")
+def test_scan_image_files_sorts_top_level_and_nested_files_together(
+    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ["z.jpg", "a10.jpg", "a2.jpg", "sub/b.jpg", "sua.jpg", "t.jpg"]:
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).touch()
+
+    expected = ["a2.jpg", "a10.jpg", "sua.jpg", "sub/b.jpg", "t.jpg", "z.jpg"]
+    assert _app._scan_image_files(root_dir=str(tmp_path)) == [
+        os.path.join(tmp_path, os.path.normpath(name)) for name in expected
+    ]
+    monkeypatch.chdir(tmp_path)
+    assert _app._scan_image_files(root_dir=".") == [
+        os.path.normpath(name) for name in expected
+    ]
+
+
+@pytest.mark.parametrize(
+    "available, toolbar_width, expected",
+    [
+        # Room to spare: the preferred size, centered.
+        (QtCore.QRect(0, 0, 1920, 1200), 1100, QtCore.QRect(320, 200, 1280, 800)),
+        # A toolbar wider than the preferred width widens the window.
+        (QtCore.QRect(0, 0, 1920, 1200), 1400, QtCore.QRect(260, 200, 1400, 800)),
+        # A small screen bounds the size; the offset of its work area carries.
+        (QtCore.QRect(0, 25, 1366, 743), 1400, QtCore.QRect(0, 25, 1366, 743)),
+    ],
+)
+def test_default_window_geometry(
+    *, available: QtCore.QRect, toolbar_width: int, expected: QtCore.QRect
+) -> None:
+    assert (
+        _app._default_window_geometry(available=available, toolbar_width=toolbar_width)
+        == expected
+    )

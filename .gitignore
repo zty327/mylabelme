@@ -1,0 +1,30 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# PyInstaller build outputs
+build/
+dist*/
+*.spec.bak
+
+# Generated binaries and archives
+*.exe
+*.zip
+*.lnk
+
+# Debug / temporary files
+*.log
+*.out
+_chosen_out/
+_ext_cfg_test/
+_test_annotations/
+_test_portable_annotations/
+
+# Local workspace data (do not commit)
+.workbuddy/

@@ -1,0 +1,631 @@
+from __future__ import annotations
+
+from typing import Final
+
+import numpy as np
+import numpy.typing as npt
+import pytest
+from PySide6.QtCore import Qt
+
+from labelme._core._shape import Shape
+from labelme._widgets._canvas_interaction import CursorRole
+from labelme._widgets._canvas_interaction import HitKind
+from labelme._widgets._canvas_interaction import HitTarget
+from labelme._widgets._canvas_interaction import cursor_shape_for
+from labelme._widgets._canvas_interaction import find_hover_target
+from labelme._widgets._canvas_interaction import find_shape_at
+from labelme._widgets._canvas_interaction import is_within_pick_threshold
+from labelme._widgets._shape_render import Palette
+from labelme._widgets._shape_render import ShapeRenderContext
+from labelme._widgets._shape_render import VertexHighlight
+
+# Shared test constants
+_EPSILON: Final[float] = 10.0
+_SCALE: Final[float] = 1.0
+_POINT_SIZE: Final[int] = 8
+
+
+def _find_unhovered(
+    *,
+    shapes: list[Shape],
+    point: npt.NDArray[np.float64],
+    scale: float,
+    epsilon: float,
+    point_size: int,
+    priority_shape: Shape | None,
+    highlight: VertexHighlight | None = None,
+    lifted: Shape | None = None,
+) -> HitTarget | None:
+    return find_hover_target(
+        shapes=shapes,
+        point=point,
+        pixel_center=(np.floor(point * scale) + 0.5) / scale,
+        context=lambda shape: ShapeRenderContext(
+            scale=scale,
+            palette=Palette.from_rgb(rgb=(0, 255, 0)),
+            point_size=point_size,
+            point_type="round",
+            selected=False,
+            fill=False,
+            highlight=highlight if shape is priority_shape else None,
+            rotation_highlight=None,
+        ),
+        selected=[],
+        lifted=lifted,
+        scale=scale,
+        epsilon=epsilon,
+        point_size=point_size,
+        priority_shape=priority_shape,
+    )
+
+
+def _point(*, x: float, y: float) -> np.ndarray:
+    return np.array([x, y], dtype=np.float64)
+
+
+def _polygon(*, points: list[tuple[float, float]]) -> Shape:
+    return Shape(shape_type="polygon", points=np.array(points, dtype=np.float64))
+
+
+def _oriented_rectangle(*, points: list[tuple[float, float]]) -> Shape:
+    return Shape(
+        shape_type="oriented_rectangle",
+        points=np.array(points, dtype=np.float64),
+    )
+
+
+# ---------------------------------------------------------------------------
+# HitTarget
+# ---------------------------------------------------------------------------
+
+
+def test_hit_target_frozen() -> None:
+    shape = _polygon(points=[(0, 0), (10, 0), (10, 10)])
+    target = HitTarget(kind=HitKind.BODY, shape=shape, index=None)
+    with pytest.raises((AttributeError, TypeError)):
+        target.kind = HitKind.VERTEX  # ty: ignore[invalid-assignment]
+
+
+# ---------------------------------------------------------------------------
+# find_hover_target — empty shapes
+# ---------------------------------------------------------------------------
+
+
+def test_find_hover_target_empty_shapes_returns_none() -> None:
+    result = _find_unhovered(
+        shapes=[],
+        point=_point(x=0.0, y=0.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result is None
+
+
+def test_visible_shape_body_hit() -> None:
+    shape = _polygon(points=[(10, 10), (50, 10), (50, 50), (10, 50)])
+    result = _find_unhovered(
+        shapes=[shape],
+        point=_point(x=25.0, y=25.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result is not None
+    assert result.kind == HitKind.BODY
+    assert result.shape is shape
+
+
+# ---------------------------------------------------------------------------
+# find_hover_target — category precedence: vertex > rotation > edge > body
+# ---------------------------------------------------------------------------
+
+
+def test_vertex_match_beats_body() -> None:
+    # Shape with vertex at (10, 10); hover exactly on vertex -> VERTEX, not BODY.
+    shape = _polygon(points=[(10, 10), (50, 10), (50, 50), (10, 50)])
+    result = _find_unhovered(
+        shapes=[shape],
+        point=_point(x=10.0, y=10.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result is not None
+    assert result.kind == HitKind.VERTEX
+    assert result.shape is shape
+    assert result.index == 0
+
+
+def test_vertex_on_last_candidate_beats_body_on_first_candidate() -> None:
+    # Two shapes: first (in list order) has a body at (25, 25) and its vertex
+    # far away; second (examined first in reverse order) has a vertex at (10, 10).
+    # Hover at (10, 10): the VERTEX on the second (topmost) shape must win.
+    body_shape = _polygon(points=[(0, 0), (100, 0), (100, 100), (0, 100)])
+    vertex_shape = _polygon(
+        points=[(10, 10), (50, 10), (50, 50), (10, 50)],
+    )
+    # shapes=[body_shape, vertex_shape]: reverse order tries vertex_shape first.
+    result = _find_unhovered(
+        shapes=[body_shape, vertex_shape],
+        point=_point(x=10.0, y=10.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result is not None
+    assert result.kind == HitKind.VERTEX
+    assert result.shape is vertex_shape
+
+
+def test_category_precedence_vertex_over_body_across_shapes() -> None:
+    # Shape A (listed first, lower paint order): has body at center, vertex far.
+    # Shape B (listed second, higher paint order, examined first): vertex at (10,10).
+    # Hover at (10,10): vertex category dominates even though shape A is "first".
+    big = _polygon(points=[(0, 0), (200, 0), (200, 200), (0, 200)])
+    small = _polygon(points=[(10, 10), (50, 10), (50, 50), (10, 50)])
+    result = _find_unhovered(
+        shapes=[big, small],
+        point=_point(x=10.0, y=10.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result is not None
+    assert result.kind == HitKind.VERTEX
+    assert result.shape is small
+
+
+# ---------------------------------------------------------------------------
+# find_hover_target — rotation-handle precedence: vertex > rotation > edge,
+# resolved globally by category rather than per candidate shape.
+# ---------------------------------------------------------------------------
+
+
+def test_rotation_handle_beats_edge_across_shapes() -> None:
+    # The oriented rectangle's rotation handle 1 sits at (20, 0); a polygon's
+    # edge passes through that same point. The polygon is examined first in
+    # candidate (reverse paint) order, so a per-shape (rather than global
+    # per-category) resolution would wrongly report its edge.
+    oriented_rect = _oriented_rectangle(points=[(0, 0), (40, 0), (40, 10), (0, 10)])
+    polygon = _polygon(
+        points=[(-100, 0), (100, 0), (100, 50), (-100, 50)],
+    )
+    result = _find_unhovered(
+        shapes=[oriented_rect, polygon],
+        point=_point(x=20.0, y=0.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result is not None
+    assert result.kind == HitKind.ROTATION_HANDLE
+    assert result.shape is oriented_rect
+    assert result.index == 1
+
+
+def test_rotation_handle_beats_body_across_shapes() -> None:
+    # (20, 0) is both the oriented rectangle's rotation handle 1 and well
+    # inside a larger polygon's interior; the polygon is examined first.
+    oriented_rect = _oriented_rectangle(points=[(0, 0), (40, 0), (40, 10), (0, 10)])
+    big_body_shape = _polygon(
+        points=[(-50, -50), (200, -50), (200, 200), (-50, 200)],
+    )
+    result = _find_unhovered(
+        shapes=[oriented_rect, big_body_shape],
+        point=_point(x=20.0, y=0.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result is not None
+    assert result.kind == HitKind.ROTATION_HANDLE
+    assert result.shape is oriented_rect
+    assert result.index == 1
+
+
+def test_vertex_beats_rotation_handle_beside_their_markers() -> None:
+    oriented_rect = _oriented_rectangle(points=[(0, 0), (40, 0), (40, 10), (0, 10)])
+    polygon_with_vertex = _polygon(
+        points=[(20, 0), (60, 0), (60, 30), (20, 30)],
+    )
+    result = _find_unhovered(
+        shapes=[polygon_with_vertex, oriented_rect],
+        point=_point(x=20.0, y=-7.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result is not None
+    assert result.kind == HitKind.VERTEX
+    assert result.shape is polygon_with_vertex
+    assert result.index == 0
+
+
+def test_rotation_handle_drawn_over_a_vertex_takes_the_press() -> None:
+    oriented_rect = _oriented_rectangle(points=[(0, 0), (40, 0), (40, 10), (0, 10)])
+    polygon_with_vertex = _polygon(
+        points=[(20, 0), (60, 0), (60, 30), (20, 30)],
+    )
+    result = _find_unhovered(
+        shapes=[polygon_with_vertex, oriented_rect],
+        point=_point(x=20.0, y=0.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result == HitTarget(
+        kind=HitKind.ROTATION_HANDLE, shape=oriented_rect, index=1
+    )
+
+
+# ---------------------------------------------------------------------------
+# find_hover_target — edge pass only for can_add_point shapes
+# ---------------------------------------------------------------------------
+
+
+def test_edge_hit_on_polygon() -> None:
+    # polygon: midpoint of top edge (10,10)-(90,10) is (50,10).
+    shape = _polygon(points=[(10, 10), (90, 10), (90, 50), (10, 50)])
+    result = _find_unhovered(
+        shapes=[shape],
+        point=_point(x=50.0, y=10.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    # Should be VERTEX or EDGE depending on distance to vertices.
+    # (50,10) is 40px from (10,10) and 40px from (90,10) — no vertex hit.
+    assert result is not None
+    assert result.kind == HitKind.EDGE
+    assert result.shape is shape
+
+
+def test_edge_not_tested_on_non_polyline_shape() -> None:
+    # A rectangle does not support can_add_point; an edge-only hover returns NONE
+    # (no vertex, no rotation, no edge pass, and body miss at far point).
+    rect = Shape(
+        shape_type="rectangle",
+        points=np.array([(10, 10), (50, 50)], dtype=np.float64),
+    )
+    # Hover at midpoint of top edge: (30, 10). For rectangle this should be BODY
+    # (inside path test), not EDGE.
+    result = _find_unhovered(
+        shapes=[rect],
+        point=_point(x=30.0, y=30.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    # rectangle is not a polyline, so edge pass is skipped; body hit for interior.
+    assert result is not None
+    assert result.kind == HitKind.BODY
+    assert result.shape is rect
+
+
+# ---------------------------------------------------------------------------
+# find_hover_target — priority_shape ordering
+# ---------------------------------------------------------------------------
+
+
+def test_priority_shape_is_checked_first() -> None:
+    # priority_shape is listed last in shapes but must be tried first.
+    # Two shapes overlap at (10,10). priority_shape has vertex at (10,10).
+    # The other shape also has vertex at (10,10).
+    # Without priority, reverse order tries shape_b first (it is last in list).
+    # With priority=shape_a, shape_a is tried first.
+    shape_a = _polygon(points=[(10, 10), (50, 10), (50, 50), (10, 50)])
+    shape_b = _polygon(points=[(10, 10), (80, 10), (80, 80), (10, 80)])
+    result = _find_unhovered(
+        shapes=[shape_b, shape_a],
+        point=_point(x=10.0, y=10.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=shape_a,
+    )
+    assert result is not None
+    assert result.kind == HitKind.VERTEX
+    assert result.shape is shape_a
+
+
+def test_priority_shape_not_in_shapes_is_still_checked() -> None:
+    # priority_shape need not be a member of shapes.
+    orphan = _polygon(points=[(10, 10), (50, 10), (50, 50), (10, 50)])
+    result = _find_unhovered(
+        shapes=[],
+        point=_point(x=10.0, y=10.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=orphan,
+    )
+    assert result is not None
+    assert result.kind == HitKind.VERTEX
+    assert result.shape is orphan
+
+
+def test_priority_shape_not_duplicated_in_candidates() -> None:
+    # priority_shape appears in shapes; it must not be examined twice.
+    shape = _polygon(points=[(10, 10), (50, 10), (50, 50), (10, 50)])
+    # Only one match expected: VERTEX at index 0.
+    result = _find_unhovered(
+        shapes=[shape],
+        point=_point(x=10.0, y=10.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=shape,
+    )
+    assert result is not None
+    assert result.kind == HitKind.VERTEX
+    assert result.shape is shape
+    assert result.index == 0
+
+
+# ---------------------------------------------------------------------------
+# find_hover_target — reverse paint order for non-priority shapes
+# ---------------------------------------------------------------------------
+
+
+def test_reverse_paint_order_topmost_body_wins() -> None:
+    # Two overlapping body-only shapes. The second in the list (top paint layer)
+    # should be returned as the body hit.
+    shape_a = _polygon(points=[(0, 0), (100, 0), (100, 100), (0, 100)])
+    shape_b = _polygon(points=[(0, 0), (100, 0), (100, 100), (0, 100)])
+    result = _find_unhovered(
+        shapes=[shape_a, shape_b],
+        point=_point(x=50.0, y=50.0),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=None,
+    )
+    assert result is not None
+    assert result.kind == HitKind.BODY
+    # shape_b is last in list, so first in reverse order — it should match first.
+    assert result.shape is shape_b
+
+
+# ---------------------------------------------------------------------------
+# find_hover_target — hover picks the shape a click selects
+# ---------------------------------------------------------------------------
+
+
+def _box() -> Shape:
+    return _polygon(points=[(0, 0), (100, 0), (100, 100), (0, 100)])
+
+
+def _keypoint(*, x: float, y: float) -> Shape:
+    return Shape(shape_type="point", points=np.array([(x, y)], dtype=np.float64))
+
+
+def _hover(
+    *,
+    shapes: list[Shape],
+    at: tuple[float, float],
+    priority: Shape | None,
+    highlight: VertexHighlight | None = None,
+) -> HitTarget | None:
+    return _find_unhovered(
+        shapes=shapes,
+        point=_point(x=at[0], y=at[1]),
+        scale=_SCALE,
+        epsilon=_EPSILON,
+        point_size=_POINT_SIZE,
+        priority_shape=priority,
+        highlight=highlight,
+        lifted=priority if highlight is not None else None,
+    )
+
+
+def _assert_hit(
+    *, result: HitTarget | None, kind: HitKind, shape: Shape, index: int | None
+) -> None:
+    assert result is not None
+    assert result.kind == kind
+    assert result.shape is shape
+    assert result.index == index
+
+
+@pytest.mark.parametrize(
+    ("keypoint_at", "cursor_at"),
+    [
+        pytest.param((50, 50), (50, 50), id="inside_box"),
+        pytest.param((50, 3), (50, 3), id="within_edge_tolerance"),
+        pytest.param((50, 50), (52, 51), id="off_center_on_dot"),
+    ],
+)
+def test_point_dot_beats_hovered_box(
+    *, keypoint_at: tuple[float, float], cursor_at: tuple[float, float]
+) -> None:
+    box = _box()
+    keypoint = _keypoint(x=keypoint_at[0], y=keypoint_at[1])
+    result = _hover(shapes=[box, keypoint], at=cursor_at, priority=box)
+    _assert_hit(result=result, kind=HitKind.BODY, shape=keypoint, index=None)
+
+
+def test_box_edge_wins_outside_point_dot() -> None:
+    # 6 px from the edge is within its tolerance but outside the 4 px dot.
+    box = _box()
+    result = _hover(shapes=[box, _keypoint(x=50, y=0)], at=(50, 6), priority=box)
+    assert result is not None
+    assert result.kind == HitKind.EDGE
+    assert result.shape is box
+
+
+def test_hovered_box_vertex_beats_point_on_corner() -> None:
+    box = _box()
+    result = _hover(
+        shapes=[box, _keypoint(x=0, y=0)],
+        at=(0, 0),
+        priority=box,
+        highlight=VertexHighlight(index=0, mode="move"),
+    )
+    _assert_hit(result=result, kind=HitKind.VERTEX, shape=box, index=0)
+
+
+def test_point_drawn_over_an_unhovered_box_corner_takes_the_press() -> None:
+    box = _box()
+    keypoint = _keypoint(x=0, y=0)
+    result = _hover(shapes=[box, keypoint], at=(0, 0), priority=None)
+    _assert_hit(result=result, kind=HitKind.BODY, shape=keypoint, index=None)
+
+
+def test_vertex_of_shape_under_later_box_stays_grabbable() -> None:
+    small = _polygon(points=[(20, 20), (40, 20), (40, 40), (20, 40)])
+    result = _hover(shapes=[small, _box()], at=(20, 20), priority=None)
+    _assert_hit(result=result, kind=HitKind.VERTEX, shape=small, index=0)
+
+
+def test_body_follows_paint_order_over_priority() -> None:
+    lower = _box()
+    upper = _box()
+    result = _hover(shapes=[lower, upper], at=(50, 50), priority=lower)
+    _assert_hit(result=result, kind=HitKind.BODY, shape=upper, index=None)
+
+
+def test_find_shape_at_prefers_point_under_later_box() -> None:
+    keypoint = _keypoint(x=50, y=50)
+    box = _box()
+    assert (
+        find_shape_at(
+            shapes=[keypoint, box],
+            point=_point(x=50.0, y=50.0),
+            scale=_SCALE,
+            point_size=_POINT_SIZE,
+            epsilon=_EPSILON,
+        )
+        is keypoint
+    )
+    _assert_hit(
+        result=_hover(shapes=[keypoint, box], at=(50, 50), priority=box),
+        kind=HitKind.BODY,
+        shape=keypoint,
+        index=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# is_within_pick_threshold
+# ---------------------------------------------------------------------------
+
+
+def test_is_within_pick_threshold_strictly_less_than() -> None:
+    a = _point(x=0.0, y=0.0)
+    # Distance = epsilon/scale - small delta => True
+    b = _point(x=9.9, y=0.0)
+    assert is_within_pick_threshold(a=a, b=b, scale=_SCALE, epsilon=_EPSILON) is True
+
+
+def test_is_within_pick_threshold_at_boundary_false() -> None:
+    # Exactly at epsilon/scale is NOT within (strictly less than).
+    a = _point(x=0.0, y=0.0)
+    b = _point(x=10.0, y=0.0)
+    assert is_within_pick_threshold(a=a, b=b, scale=_SCALE, epsilon=_EPSILON) is False
+
+
+def test_is_within_pick_threshold_beyond_boundary_false() -> None:
+    a = _point(x=0.0, y=0.0)
+    b = _point(x=11.0, y=0.0)
+    assert is_within_pick_threshold(a=a, b=b, scale=_SCALE, epsilon=_EPSILON) is False
+
+
+def test_is_within_pick_threshold_scale_shrinks_image_radius() -> None:
+    # At scale=2, the image-space threshold is epsilon/2 = 5.
+    # Distance of 6 in image space > 5, so False.
+    a = _point(x=0.0, y=0.0)
+    b = _point(x=6.0, y=0.0)
+    assert is_within_pick_threshold(a=a, b=b, scale=2.0, epsilon=_EPSILON) is False
+
+
+def test_is_within_pick_threshold_scale_shrinks_image_radius_hit() -> None:
+    # At scale=2, image threshold = 5. Distance of 4 < 5 => True.
+    a = _point(x=0.0, y=0.0)
+    b = _point(x=4.0, y=0.0)
+    assert is_within_pick_threshold(a=a, b=b, scale=2.0, epsilon=_EPSILON) is True
+
+
+def test_is_within_pick_threshold_larger_scale_smaller_image_radius() -> None:
+    # At scale=0.5, image threshold = 20. Distance 15 < 20 => True.
+    a = _point(x=0.0, y=0.0)
+    b = _point(x=15.0, y=0.0)
+    assert is_within_pick_threshold(a=a, b=b, scale=0.5, epsilon=_EPSILON) is True
+
+
+# ---------------------------------------------------------------------------
+# cursor_shape_for
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("role", "expected"),
+    [
+        (CursorRole.DEFAULT, Qt.CursorShape.ArrowCursor),
+        (CursorRole.DRAW, Qt.CursorShape.CrossCursor),
+        (CursorRole.HANDLE, Qt.CursorShape.PointingHandCursor),
+        (CursorRole.GRAB, Qt.CursorShape.OpenHandCursor),
+        (CursorRole.MOVE, Qt.CursorShape.ClosedHandCursor),
+    ],
+)
+def test_cursor_shape_for_all_roles(
+    *, role: CursorRole, expected: Qt.CursorShape
+) -> None:
+    assert cursor_shape_for(role=role) == expected
+
+
+def test_extent_reject_never_changes_the_hover_target(
+    *, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = np.random.default_rng(0)
+
+    def at(*offsets: tuple[float, float]) -> np.ndarray:
+        return rng.uniform(20, 180, size=2) + np.array(offsets, dtype=np.float64)
+
+    shapes = [
+        Shape(shape_type="polygon", points=at((0, 0), (30, 5), (20, 35))),
+        Shape(shape_type="rectangle", points=at((0, 0), (25, 15))),
+        Shape(shape_type="circle", points=at((0, 0), (12, 9))),
+        Shape(shape_type="line", points=at((0, 0), (30, 20))),
+        Shape(shape_type="linestrip", points=at((0, 0), (15, 20), (30, 0))),
+        Shape(shape_type="point", points=at((0, 0))),
+        Shape(
+            shape_type="mask",
+            points=at((0, 0), (9, 9)),
+            mask=np.ones((10, 10), dtype=bool),
+        ),
+        _oriented_rectangle(points=[(100, 100), (140, 110), (135, 130), (95, 120)]),
+    ]
+    points = rng.uniform(0, 200, size=(2000, 2))
+
+    def targets() -> list[HitTarget | None]:
+        return [
+            _find_unhovered(
+                shapes=shapes,
+                point=point,
+                scale=1.5,
+                epsilon=10.0,
+                point_size=8,
+                priority_shape=None,
+            )
+            for point in points
+        ]
+
+    rejected = targets()
+    monkeypatch.setattr(
+        "labelme._widgets._canvas_interaction._is_near_extent", lambda **_: True
+    )
+
+    assert rejected == targets()
+    assert {target.kind for target in rejected if target is not None} == set(HitKind)
